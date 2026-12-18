@@ -49,19 +49,85 @@ function enhance(s){
  }
 }
 
-async function album(){
- const k=location.hash.match(/^#gift=([a-f0-9]{48})$/)?.[1]
- let token=k
- try{if(k)localStorage.setItem('album',k);else token=localStorage.getItem('album')}catch{}
- if(k)history.replaceState(null,'',location.pathname)
- if(!token)return
- const key=await crypto.subtle.importKey('raw',new Uint8Array(token.match(/../g).map(x=>parseInt(x,16))),'AES-GCM',false,['decrypt'])
- await Promise.allSettled(P.map(async(_,i)=>{
- const data=new Uint8Array(await (await fetch('memory'+i+'.bin')).arrayBuffer())
- const bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv:data.slice(0,12)},key,data.slice(12))
- P[i]=URL.createObjectURL(new Blob([bytes],{type:'image/jpeg'}))
- document.querySelectorAll('[data-photo="'+i+'"]').forEach(el=>el.src=P[i])
+function albumToken(value) {
+ const match = /^#gift=([a-f0-9]{48})$/i.exec(value)
+ return match ? match[1].toLowerCase() : null
+}
+function albumStatus(message) {
+ document.querySelector('#album-status').textContent = message
+}
+async function album(token, feedback = false) {
+ if (!/^[a-f0-9]{48}$/.test(token || '')) return
+ const raw = Uint8Array.from(token.match(/../g), pair => parseInt(pair, 16))
+ const subtle = globalThis.crypto?.subtle
+ let key
+ try { if (subtle) key = await subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']) } catch {}
+ let fallback
+ async function decrypt(data) {
+   if (data.length < 29) throw new Error('Unvollständiges Bild')
+   const iv = data.subarray(0, 12), ciphertext = data.subarray(12)
+   if (key) {
+     try { return await subtle.decrypt({name:'AES-GCM', iv}, key, ciphertext) } catch {}
+   }
+   fallback ||= import('./album-crypto.js')
+   const {gcm} = await fallback
+   return gcm(raw, iv).decrypt(ciphertext)
+ }
+ if (feedback) albumStatus('Fotos werden geladen …')
+ let next = 0, loaded = 0
+ await Promise.all(Array.from({length:3}, async () => {
+   while (next < P.length) {
+     const i = next++
+     try {
+       const response = await fetch('memory'+i+'.bin')
+       if (!response.ok) continue
+       const bytes = await decrypt(new Uint8Array(await response.arrayBuffer()))
+       const photo = URL.createObjectURL(new Blob([bytes], {type:'image/jpeg'}))
+       if (P[i].startsWith('blob:')) URL.revokeObjectURL(P[i])
+       P[i] = photo
+       document.querySelectorAll('[data-photo="'+i+'"]').forEach(el => el.src = photo)
+       loaded++
+       if (loaded === 1) {
+         try { localStorage.setItem('album', token) } catch {}
+       }
+     } catch {}
+   }
  }))
+ if (feedback) albumStatus(loaded === P.length ? 'Fotos sind auf diesem Gerät freigeschaltet.' :
+   loaded ? 'Einige Fotos konnten nicht geladen werden. Versuch es bei guter Verbindung erneut.' :
+   'Fotos konnten nicht geladen werden. Prüfe den Link auf der Karte und deine Internetverbindung.')
+}
+const albumForm = document.querySelector('#album-form')
+const albumInput = document.querySelector('#album-link')
+const albumSubmit = albumForm.querySelector('button')
+async function loadAlbum(token, feedback) {
+ albumSubmit.disabled = true
+ try { await album(token, feedback) } finally { albumSubmit.disabled = false }
+}
+albumForm.addEventListener('submit', event => {
+ event.preventDefault()
+ let token
+ try {
+   const url = new URL(albumInput.value.trim())
+   if (url.origin === location.origin && new URL('.', url).pathname === new URL('.', location.href).pathname) {
+     token = albumToken(url.hash)
+   }
+ } catch {}
+ albumInput.value = ''
+ if (token) void loadAlbum(token, true)
+ else albumStatus('Bitte füge den vollständigen Link vom QR-Code auf der Karte ein.')
+})
+function openAlbumFromLocation() {
+ const token = albumToken(location.hash)
+ if (!token) return false
+ try { history.replaceState(null, '', location.pathname + location.search) } catch {}
+ void loadAlbum(token, true)
+ return true
+}
+if (!openAlbumFromLocation()) {
+ let saved
+ try { saved = localStorage.getItem('album') } catch {}
+ if (saved) void loadAlbum(saved, false)
 }
 document.addEventListener('error',event=>{
  const image=event.target
@@ -69,5 +135,4 @@ document.addEventListener('error',event=>{
  const id=image.getAttribute('src')?.match(/^food(\d+)\.webp$/)?.[1]
  if(id!==undefined)image.src='dish'+id+'.jpg'
 },true)
-album().catch(()=>{})
-onhashchange=()=>draw();draw()
+window.addEventListener('hashchange',()=>{openAlbumFromLocation();draw()});draw()
